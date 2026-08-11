@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.coverage
+.env
+.pytest_cache/
+.ruff_cache/
+.venv/
+htmlcov/
+config/bot.json
+data/
+*.db-wal
+*.db-shm

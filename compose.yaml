@@ -1,0 +1,23 @@
+services:
+  bot:
+    build:
+      context: .
+    image: aegis-mythic-plus-dbot:local
+    restart: unless-stopped
+    environment:
+      DISCORD_TOKEN: ${DISCORD_TOKEN:?DISCORD_TOKEN must be set}
+      AEGIS_CONFIG_PATH: /app/config/bot.json
+      AEGIS_DATABASE_PATH: /data/aegis.db
+    volumes:
+      - aegis-data:/data
+      - ./config:/app/config:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  aegis-data:
