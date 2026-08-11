@@ -8,7 +8,8 @@ from aegis_mythic_plus_dbot.database import Database
 
 class AegisBot(commands.Bot):
     def __init__(self, config: Config) -> None:
-        intents = discord.Intents.all()
+        intents = discord.Intents.none()
+        intents.guilds = True
         super().__init__(
             command_prefix=commands.when_mentioned_or("!"), intents=intents
         )

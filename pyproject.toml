@@ -7,7 +7,7 @@ name = "aegis-mythic-plus-dbot"
 version = "0.1.0"
 description = "A Discord bot for Aegis Mythic Plus"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.13"
 dependencies = [
     "aiosqlite>=0.22.1",
     "discord.py>=2.4,<3",

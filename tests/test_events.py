@@ -39,6 +39,16 @@ def test_rejects_non_eu_event_date() -> None:
         parse_event_time("2026-08-12", "20:00", ZoneInfo("Europe/Berlin"))
 
 
+def test_rejects_nonexistent_event_time_during_dst_gap() -> None:
+    with pytest.raises(ValueError, match="does not exist"):
+        parse_event_time("29.03.2026", "02:30", ZoneInfo("Europe/Berlin"))
+
+
+def test_rejects_ambiguous_event_time_during_dst_fold() -> None:
+    with pytest.raises(ValueError, match="ambiguous"):
+        parse_event_time("25.10.2026", "02:30", ZoneInfo("Europe/Berlin"))
+
+
 @pytest.mark.parametrize(
     ("now", "expected"),
     [

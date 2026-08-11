@@ -4,6 +4,18 @@ import os
 import sqlite3
 from pathlib import Path
 
+from aegis_mythic_plus_dbot.database import validate_schema_version
+
+
+def check_database(connection: sqlite3.Connection) -> None:
+    connection.execute("PRAGMA schema_version").fetchone()
+    versions = [
+        row[0] for row in connection.execute("SELECT version FROM schema_version")
+    ]
+    validate_schema_version(versions)
+    connection.execute("BEGIN IMMEDIATE")
+    connection.rollback()
+
 
 def main() -> None:
     command = Path("/proc/1/cmdline").read_bytes().replace(b"\0", b" ")
@@ -17,10 +29,8 @@ def main() -> None:
     database_uri = f"{database_path.resolve().as_uri()}?mode=rw"
     try:
         with sqlite3.connect(database_uri, uri=True, timeout=5) as connection:
-            connection.execute("PRAGMA schema_version").fetchone()
-            connection.execute("BEGIN IMMEDIATE")
-            connection.rollback()
-    except sqlite3.Error as error:
+            check_database(connection)
+    except (sqlite3.Error, ValueError) as error:
         raise SystemExit(f"database check failed: {error}") from error
 
 

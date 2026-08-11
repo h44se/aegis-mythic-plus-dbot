@@ -22,13 +22,24 @@ def parse_key_level(value: str, allowed_levels: tuple[int, ...]) -> tuple[int, i
 
 def parse_event_time(date: str, time: str, timezone: ZoneInfo) -> datetime:
     try:
-        local = datetime.strptime(
-            f"{date.strip()} {time.strip()}", "%d.%m.%Y %H:%M"
-        ).replace(tzinfo=timezone)
+        naive = datetime.strptime(f"{date.strip()} {time.strip()}", "%d.%m.%Y %H:%M")
     except ValueError as error:
         raise ValueError("Use date DD.MM.YYYY and 24-hour time HH:MM") from error
 
-    starts_at = local.astimezone(UTC)
+    candidates: list[datetime] = []
+    for fold in (0, 1):
+        local = naive.replace(tzinfo=timezone, fold=fold)
+        starts_at = local.astimezone(UTC)
+        round_trip = starts_at.astimezone(timezone)
+        if round_trip.replace(tzinfo=None) == naive and round_trip.fold == fold:
+            candidates.append(starts_at)
+
+    if not candidates:
+        raise ValueError("Event time does not exist in the configured timezone")
+    if len(candidates) > 1:
+        raise ValueError("Event time is ambiguous in the configured timezone")
+
+    starts_at = candidates[0]
     now = datetime.now(UTC)
     if starts_at <= now:
         raise ValueError("Event time must be in the future")

@@ -1,3 +1,4 @@
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
@@ -18,6 +19,9 @@ if TYPE_CHECKING:
     from aegis_mythic_plus_dbot.bot import AegisBot
 
 
+logger = logging.getLogger(__name__)
+
+
 @dataclass(slots=True)
 class EventDraft:
     dungeon_id: str | None = None
@@ -27,6 +31,7 @@ class EventDraft:
 class LfmCog(commands.Cog):
     def __init__(self, bot: "AegisBot") -> None:
         self.bot = bot
+        self.failed_event_ids: set[int] = set()
         self.lifecycle.start()
 
     async def cog_unload(self) -> None:
@@ -47,8 +52,36 @@ class LfmCog(commands.Cog):
 
     @tasks.loop(seconds=60)
     async def lifecycle(self) -> None:
+        await self.retry_failed_refreshes()
         for event in await self.bot.database.advance_lifecycle(datetime.now(UTC)):
-            await refresh_event_message(self.bot, event)
+            await self.refresh_event(event)
+
+    async def refresh_event(self, event: Event) -> bool:
+        success = await refresh_event_message(self.bot, event)
+        if success:
+            self.failed_event_ids.discard(event.id)
+        else:
+            self.failed_event_ids.add(event.id)
+        return success
+
+    async def retry_failed_refreshes(self) -> None:
+        for event_id in tuple(self.failed_event_ids):
+            event = await self.bot.database.get_event(event_id)
+            if event is None:
+                self.failed_event_ids.discard(event_id)
+                logger.info("Dropping refresh retry for missing event_id=%s", event_id)
+                continue
+            if event.message_id is None and event.status is not EventStatus.SCHEDULED:
+                self.failed_event_ids.discard(event_id)
+                logger.warning(
+                    "Dropping refresh retry for terminal event without a message: "
+                    "event_id=%s channel_id=%s message_id=None status=%s",
+                    event.id,
+                    event.channel_id,
+                    event.status,
+                )
+                continue
+            await self.refresh_event(event)
 
     @lifecycle.before_loop
     async def before_lifecycle(self) -> None:
@@ -230,42 +263,103 @@ class ConfirmCreateView(discord.ui.View):
             return
         self.publishing = True
         await interaction.response.defer(ephemeral=True)
-        event = await self.bot.database.create_event(
-            guild_id=self.bot.config.guild_id,
-            channel_id=self.bot.config.event_channel_id,
-            creator_id=interaction.user.id,
-            dungeon_id=self.draft.dungeon_id,
-            key_min=self.key_min,
-            key_max=self.key_max,
-            starts_at=self.starts_at,
-        )
-        if self.draft.creator_role is not None:
-            await self.bot.database.add_creator_signup(
-                event.id, interaction.user.id, self.draft.creator_role
-            )
         channel = self.bot.get_channel(self.bot.config.event_channel_id)
         if not isinstance(channel, discord.TextChannel):
-            await self.bot.database.delete_event(event.id)
             self.publishing = False
             await interaction.followup.send(
                 "The configured event channel is unavailable.", ephemeral=True
             )
             return
-        signups = await self.bot.database.signups(event.id)
+        try:
+            event = await self.bot.database.create_event(
+                guild_id=self.bot.config.guild_id,
+                channel_id=self.bot.config.event_channel_id,
+                creator_id=interaction.user.id,
+                dungeon_id=self.draft.dungeon_id,
+                key_min=self.key_min,
+                key_max=self.key_max,
+                starts_at=self.starts_at,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to create event for publication: guild_id=%s channel_id=%s "
+                "creator_id=%s",
+                self.bot.config.guild_id,
+                self.bot.config.event_channel_id,
+                interaction.user.id,
+            )
+            self.publishing = False
+            await interaction.followup.send(
+                "The event could not be created. Please try again.", ephemeral=True
+            )
+            return
+        try:
+            if self.draft.creator_role is not None:
+                await self.bot.database.add_creator_signup(
+                    event.id, interaction.user.id, self.draft.creator_role
+                )
+            signups = await self.bot.database.signups(event.id)
+        except Exception:
+            logger.exception(
+                "Failed to prepare event publication: event_id=%s channel_id=%s "
+                "message_id=None",
+                event.id,
+                event.channel_id,
+            )
+            await cleanup_failed_publication(self.bot, event.id)
+            self.publishing = False
+            await interaction.followup.send(
+                "The event could not be prepared. Please try again.", ephemeral=True
+            )
+            return
         try:
             message = await channel.send(
                 embed=event_embed(self.bot.config, event, signups),
                 view=SignupView(self.bot),
             )
         except discord.HTTPException:
-            await self.bot.database.delete_event(event.id)
+            logger.exception(
+                "Discord rejected event publication: event_id=%s channel_id=%s "
+                "message_id=None",
+                event.id,
+                event.channel_id,
+            )
+            await cleanup_failed_publication(self.bot, event.id)
             self.publishing = False
             await interaction.followup.send(
                 "Discord rejected the event message. Check bot permissions.",
                 ephemeral=True,
             )
             return
-        await self.bot.database.set_message_id(event.id, message.id)
+        except Exception:
+            logger.exception(
+                "Failed to build or send event publication: event_id=%s "
+                "channel_id=%s message_id=None",
+                event.id,
+                event.channel_id,
+            )
+            await cleanup_failed_publication(self.bot, event.id)
+            self.publishing = False
+            await interaction.followup.send(
+                "The event could not be published. Please try again.", ephemeral=True
+            )
+            return
+        try:
+            await self.bot.database.set_message_id(event.id, message.id)
+        except Exception:
+            logger.exception(
+                "Failed to persist published message: event_id=%s channel_id=%s "
+                "message_id=%s",
+                event.id,
+                event.channel_id,
+                message.id,
+            )
+            await cleanup_failed_publication(self.bot, event.id, message)
+            self.publishing = False
+            await interaction.followup.send(
+                "The event could not be published. Please try again.", ephemeral=True
+            )
+            return
         await interaction.edit_original_response(
             content=f"Event published: {message.jump_url}", view=None
         )
@@ -302,9 +396,20 @@ class SignupView(discord.ui.View):
         except ValueError as error:
             await interaction.response.send_message(str(error), ephemeral=True)
             return
-        await interaction.response.edit_message(
-            embed=event_embed(self.bot.config, event, signups), view=self
-        )
+        try:
+            await interaction.response.edit_message(
+                embed=event_embed(self.bot.config, event, signups), view=self
+            )
+        except discord.HTTPException:
+            queue_event_refresh(self.bot, event)
+            logger.exception(
+                "Failed to refresh signup message: event_id=%s channel_id=%s "
+                "message_id=%s",
+                event.id,
+                event.channel_id,
+                event.message_id,
+            )
+            raise
 
     @discord.ui.button(
         label="Tank", emoji="🛡️", style=discord.ButtonStyle.primary, custom_id="lfm:tank"
@@ -358,7 +463,8 @@ class ManageEventSelect(discord.ui.Select[ManageEventView]):
             placeholder=f"Choose an event to {mode}",
             options=[
                 discord.SelectOption(
-                    label=f"Event #{event.id}: {event.dungeon_id}", value=str(event.id)
+                    label=f"Event #{event.id}: {event.dungeon_id}"[:100],
+                    value=str(event.id),
                 )
                 for event in events
             ],
@@ -379,7 +485,7 @@ class ManageEventSelect(discord.ui.Select[ManageEventView]):
                     content=str(error), view=LfmPanel(self.bot)
                 )
                 return
-            await refresh_event_message(self.bot, event)
+            await refresh_or_queue(self.bot, event)
             await interaction.response.edit_message(
                 content=f"Event #{event.id} cancelled.", view=LfmPanel(self.bot)
             )
@@ -467,7 +573,7 @@ class EditEventModal(discord.ui.Modal, title="Edit Mythic+ event"):
         except ValueError as error:
             await interaction.response.send_message(str(error), ephemeral=True)
             return
-        await refresh_event_message(self.bot, event)
+        await refresh_or_queue(self.bot, event)
         await interaction.response.edit_message(
             content=f"Event #{event.id} updated.", view=LfmPanel(self.bot)
         )
@@ -478,9 +584,12 @@ async def show_manage_events(
     interaction: discord.Interaction,
     mode: Literal["edit", "cancel"],
 ) -> None:
+    creator_id = None if can_manage_all(bot, interaction) else interaction.user.id
     events = [
         event
-        for event in await bot.database.upcoming_events(bot.config.guild_id)
+        for event in await bot.database.upcoming_events(
+            bot.config.guild_id, creator_id=creator_id
+        )
         if can_manage(bot, interaction, event)
     ]
     if not events:
@@ -496,6 +605,10 @@ async def show_manage_events(
 def can_manage(bot: "AegisBot", interaction: discord.Interaction, event: Event) -> bool:
     if interaction.user.id == event.creator_id:
         return True
+    return can_manage_all(bot, interaction)
+
+
+def can_manage_all(bot: "AegisBot", interaction: discord.Interaction) -> bool:
     if not isinstance(interaction.user, discord.Member):
         return False
     if interaction.user.guild_permissions.manage_guild:
@@ -505,12 +618,80 @@ def can_manage(bot: "AegisBot", interaction: discord.Interaction, event: Event) 
     )
 
 
-async def refresh_event_message(bot: "AegisBot", event: Event) -> None:
-    if event.message_id is None:
+def queue_event_refresh(bot: "AegisBot", event: Event) -> None:
+    cog = bot.get_cog("LfmCog")
+    if isinstance(cog, LfmCog):
+        cog.failed_event_ids.add(event.id)
         return
+    logger.error(
+        "Cannot queue event refresh because LfmCog is unavailable: "
+        "event_id=%s channel_id=%s message_id=%s",
+        event.id,
+        event.channel_id,
+        event.message_id,
+    )
+
+
+async def refresh_or_queue(bot: "AegisBot", event: Event) -> bool:
+    cog = bot.get_cog("LfmCog")
+    if isinstance(cog, LfmCog):
+        return await cog.refresh_event(event)
+    return await refresh_event_message(bot, event)
+
+
+async def cleanup_failed_publication(
+    bot: "AegisBot", event_id: int, message: discord.Message | None = None
+) -> None:
+    if message is not None:
+        try:
+            await message.delete()
+        except Exception:
+            logger.exception(
+                "Failed to delete orphaned Discord message: event_id=%s "
+                "channel_id=%s message_id=%s",
+                event_id,
+                message.channel.id,
+                message.id,
+            )
+            logger.error(
+                "Retaining failed publication in the database for manual cleanup: "
+                "event_id=%s channel_id=%s message_id=%s",
+                event_id,
+                message.channel.id,
+                message.id,
+            )
+            return
+    try:
+        await bot.database.delete_event(event_id)
+    except Exception:
+        logger.exception(
+            "Failed to delete event after publication failure: event_id=%s "
+            "channel_id=%s message_id=%s",
+            event_id,
+            None if message is None else message.channel.id,
+            None if message is None else message.id,
+        )
+
+
+async def refresh_event_message(bot: "AegisBot", event: Event) -> bool:
+    if event.message_id is None:
+        logger.warning(
+            "Cannot refresh event without a message: event_id=%s channel_id=%s "
+            "message_id=None",
+            event.id,
+            event.channel_id,
+        )
+        return False
     channel = bot.get_channel(event.channel_id)
     if not isinstance(channel, discord.TextChannel):
-        return
+        logger.error(
+            "Cannot refresh event because channel is unavailable: event_id=%s "
+            "channel_id=%s message_id=%s",
+            event.id,
+            event.channel_id,
+            event.message_id,
+        )
+        return False
     try:
         message = await channel.fetch_message(event.message_id)
         signups = await bot.database.signups(event.id)
@@ -520,5 +701,21 @@ async def refresh_event_message(bot: "AegisBot", event: Event) -> None:
                 if isinstance(item, discord.ui.Button):
                     item.disabled = True
         await message.edit(embed=event_embed(bot.config, event, signups), view=view)
-    except discord.HTTPException:
-        return
+    except discord.NotFound:
+        logger.warning(
+            "Event message no longer exists; stopping refresh retries: event_id=%s "
+            "channel_id=%s message_id=%s",
+            event.id,
+            event.channel_id,
+            event.message_id,
+        )
+        return True
+    except Exception:
+        logger.exception(
+            "Failed to refresh event message: event_id=%s channel_id=%s message_id=%s",
+            event.id,
+            event.channel_id,
+            event.message_id,
+        )
+        return False
+    return True

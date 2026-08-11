@@ -54,3 +54,40 @@ def test_rejects_unknown_timezone(tmp_path: Path) -> None:
         Config.from_environment(
             {"DISCORD_TOKEN": "token", "AEGIS_CONFIG_PATH": str(path)}
         )
+
+
+@pytest.mark.parametrize(
+    ("field", "limit"),
+    [("id", 100), ("name", 100), ("short_name", 193)],
+)
+def test_accepts_dungeon_field_length_limit(
+    tmp_path: Path, field: str, limit: int
+) -> None:
+    path = tmp_path / "bot.json"
+    dungeon = {"id": "id", "name": "name", "short_name": "short"}
+    dungeon[field] = "x" * limit
+    write_config(path, dungeons=[dungeon])
+
+    config = Config.from_environment(
+        {"DISCORD_TOKEN": "token", "AEGIS_CONFIG_PATH": str(path)}
+    )
+
+    assert getattr(config.dungeons[0], field) == "x" * limit
+
+
+@pytest.mark.parametrize(
+    ("field", "limit"),
+    [("id", 100), ("name", 100), ("short_name", 193)],
+)
+def test_rejects_dungeon_field_over_length_limit(
+    tmp_path: Path, field: str, limit: int
+) -> None:
+    path = tmp_path / "bot.json"
+    dungeon = {"id": "id", "name": "name", "short_name": "short"}
+    dungeon[field] = "x" * (limit + 1)
+    write_config(path, dungeons=[dungeon])
+
+    with pytest.raises(RuntimeError, match=rf"dungeon {field}.*{limit}"):
+        Config.from_environment(
+            {"DISCORD_TOKEN": "token", "AEGIS_CONFIG_PATH": str(path)}
+        )

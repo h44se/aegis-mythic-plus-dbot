@@ -6,6 +6,14 @@ from pathlib import Path
 from typing import cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+_DUNGEON_FIELD_LIMITS = {
+    "id": 100,
+    "name": 100,
+    # A 19-digit event id and two 19-digit key levels use 63 other characters
+    # in an upcoming embed field name, leaving 193 of Discord's 256-character cap.
+    "short_name": 193,
+}
+
 
 @dataclass(frozen=True, slots=True)
 class Dungeon:
@@ -115,9 +123,14 @@ def _dungeon(value: object) -> Dungeon:
         raise RuntimeError("each dungeon must be an object")
     dungeon = cast(dict[str, object], value)
     fields: list[str] = []
-    for key in ("id", "name", "short_name"):
+    for key, limit in _DUNGEON_FIELD_LIMITS.items():
         field = dungeon.get(key)
         if not isinstance(field, str) or not field.strip():
             raise RuntimeError(f"dungeon {key} must be a non-empty string")
-        fields.append(field.strip())
+        normalized = field.strip()
+        if len(normalized) > limit:
+            raise RuntimeError(
+                f"dungeon {key} cannot contain more than {limit} characters"
+            )
+        fields.append(normalized)
     return Dungeon(*fields)
